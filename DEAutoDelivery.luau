@@ -1,5 +1,7 @@
 -- DEAutoDelivery v3 — toggle UI + guarded teleport + independent anti-AFK
--- Requires: getgenv, getconnections (optional), VirtualUser
+-- Anti-AFK ported from twvl/Anti-AFK (dx9bloob): presses + releases Space every
+-- 1 second, and disables the game's Idled handlers.
+-- Requires: getgenv, getconnections (optional), VirtualInputManager
 
 if getgenv().DEAutoDelivery then
     pcall(function() getgenv().DEAutoDelivery.Stop() end)
@@ -18,7 +20,7 @@ local Plrs = game:GetService('Players')
 local RunService = game:GetService('RunService')
 local CS = game:GetService('CollectionService')
 local RS = game:GetService('ReplicatedStorage')
-local VU = game:GetService('VirtualUser')
+local VIM = game:GetService('VirtualInputManager')
 local UIS = game:GetService('UserInputService')
 local TS = game:GetService('TweenService')
 
@@ -33,8 +35,10 @@ local towablesData = require(RS.Modules.Shared.DataManager.Data.TowablesData)
 local vehicleData = require(RS.Modules.Shared.DataManager.Data.VehicleData)
 local tpGuard = require(RS.Modules.Client.Exploit.VehicleTeleportDetectionController)
 
--- How often the anti-AFK loop sends synthetic input (seconds).
-local AFK_PULSE_INTERVAL = 45
+-- Anti-AFK cadence (seconds) and key, matching twvl/Anti-AFK's main.py:
+--   while True: keyboard.press('space'); keyboard.release('space'); sleep(1)
+local AFK_PULSE_INTERVAL = 1
+local AFK_KEY = Enum.KeyCode.Space
 
 local DE = {
     Enabled = false,
@@ -358,15 +362,30 @@ end
 -- ============================================================
 -- Anti-AFK (independent, self-cadenced)
 -- ============================================================
--- Sends one harmless synthetic input to reset Roblox's idle timer.
--- Right-clicking at the viewport origin lands on the topbar dead zone,
--- so it registers input without pressing any game UI.
+-- Port of twvl/Anti-AFK: press + release the jump key once per second so the
+-- idle timer never trips. Real key events (not VirtualUser clicks) are what
+-- Roblox counts as user input, which is why the old right-click pulse failed.
+-- While driving, Space is ignored by the vehicle seat, so it is harmless.
 local function afkPulse()
     local ok = pcall(function()
-        VU:CaptureController()
-        VU:ClickButton2(Vector2.new(0, 0))
+        VIM:SendKeyEvent(true, AFK_KEY, false, game)
+        VIM:SendKeyEvent(false, AFK_KEY, false, game)
     end)
-    return ok
+    if ok then return true end
+
+    -- Fallbacks for executors that block VirtualInputManager.
+    if mousemoverel then
+        local moved = pcall(mousemoverel, 1, 0)
+        if moved then return true end
+    end
+
+    local char = plr.Character
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if hum then
+        hum.Jump = true
+        return true
+    end
+    return false
 end
 
 local function startAntiAfk()
