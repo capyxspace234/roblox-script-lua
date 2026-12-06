@@ -1,5 +1,5 @@
 --!nocheck
--- DEAutoDelivery v3 — toggle UI + guarded teleport + independent anti-AFK
+-- DEAutoDelivery v4 — toggle UI + guarded teleport + independent anti-AFK
 -- Anti-AFK ported from twvl/Anti-AFK (dx9bloob): presses + releases Space every
 -- 1 second, and disables the game's Idled handlers.
 -- Requires: getgenv, getconnections (optional), VirtualInputManager
