@@ -1,3 +1,4 @@
+--!nocheck
 -- DEAutoDelivery v3 — toggle UI + guarded teleport + independent anti-AFK
 -- Anti-AFK ported from twvl/Anti-AFK (dx9bloob): presses + releases Space every
 -- 1 second, and disables the game's Idled handlers.
@@ -25,6 +26,8 @@ local UIS = game:GetService('UserInputService')
 local TS = game:GetService('TweenService')
 
 local plr = Plrs.LocalPlayer
+local Env = (getgenv and getgenv()) or _G
+local CLEANUP_KEY = '__DEAutoDeliveryCleanup'
 local delivery = require(RS.Modules.Client.Jobs.Tasks.DeliveryJobTask)
 local deliveryUtil = require(RS.Modules.Shared.Jobs.Delivery.DeliveryUtil)
 local vehicles = require(RS.Modules.Client.Vehicles.VehicleController)
@@ -170,6 +173,14 @@ end
 -- Vehicle setup
 -- ============================================================
 local function setupVehicle(hum, state)
+    -- If the player is already driving a vehicle, adopt it (no auto-spawn).
+    local car = vehicleUtil.getPlayerData(plr)
+    if car and car.Model and car.Model.Parent and car.WeightPart and car.WeightPart.Parent
+        and hum and hum.SeatPart and hum.SeatPart:IsDescendantOf(car.Model) then
+        return true
+    end
+
+    -- Otherwise fall back to v3 auto-spawn logic.
     if not DE._checked then
         local owned = vehicleData.GetOwnedVehicleIds(plr, true)
         local capacity = 0
@@ -207,7 +218,7 @@ local function setupVehicle(hum, state)
         return false
     end
 
-    local car = vehicleUtil.getPlayerData(plr)
+    car = vehicleUtil.getPlayerData(plr)
     if not car or car.Model ~= model then
         clearHover()
         local seat = model:FindFirstChild('VehicleSeat')
@@ -367,6 +378,14 @@ end
 -- Roblox counts as user input, which is why the old right-click pulse failed.
 -- While driving, Space is ignored by the vehicle seat, so it is harmless.
 local function afkPulse()
+    -- Keep the game's Idled handlers disabled.
+    if getconnections then
+        pcall(function()
+            for _, c in ipairs(getconnections(plr.Idled)) do
+                pcall(function() c:Disable() end)
+            end
+        end)
+    end
     local ok = pcall(function()
         VIM:SendKeyEvent(true, AFK_KEY, false, game)
         VIM:SendKeyEvent(false, AFK_KEY, false, game)
@@ -441,6 +460,56 @@ function DE.ToggleAntiAfk()
 end
 
 -- ============================================================
+-- Money (from live HUD)
+-- ============================================================
+local _moneyNode = nil
+local function findMoneyNode()
+    if _moneyNode and _moneyNode.Parent then return _moneyNode end
+    local pg = plr:FindFirstChild('PlayerGui')
+    if not pg then return nil end
+    local hud = pg:FindFirstChild('HUD')
+    if not hud then return nil end
+    for _, path in ipairs({
+        'HUD.MainHUD.SideHUD.BL-Row3.Money_KEYSOLE.Holder.Money',
+        'HUD.MainHUD.SideHUD.BL-Row3.Money_MOBILE.Holder.Money',
+    }) do
+        local node = hud
+        for seg in string.gmatch(path, '[^.]+') do
+            node = node and node:FindFirstChild(seg)
+        end
+        if node and node:IsA('TextLabel') then _moneyNode = node; return node end
+    end
+    for _, d in ipairs(hud:GetDescendants()) do
+        if d:IsA('TextLabel') and d.Name == 'Money' then
+            _moneyNode = d; return d
+        end
+    end
+    return nil
+end
+
+local function getMoney()
+    local node = findMoneyNode()
+    if node then
+        local txt = (node.Text or ''):gsub('[^%d]', '')
+        local n = tonumber(txt)
+        if n then return n end
+    end
+    local candidates = { 'Money', 'Cash', 'Coins', 'Credits', 'Dollars' }
+    local ls = plr:FindFirstChild('leaderstats')
+    if ls then
+        for _, name in ipairs(candidates) do
+            local v = ls:FindFirstChild(name)
+            if v and (v:IsA('IntValue') or v:IsA('NumberValue')) then return v.Value end
+        end
+    end
+    for _, name in ipairs(candidates) do
+        local a = plr:GetAttribute(name)
+        if type(a) == 'number' then return a end
+    end
+    return nil
+end
+
+-- ============================================================
 -- UI
 -- ============================================================
 local function mk(class, props, parent)
@@ -460,9 +529,54 @@ local function buildUI()
     gui.Parent = plr:WaitForChild('PlayerGui')
     DE._ui.gui = gui
 
+    -- 3D render overlay (big stats when rendering disabled)
+    local overlay = Instance.new('Frame')
+    overlay.Name = 'RenderOverlay'
+    overlay.Size = UDim2.fromScale(1, 1)
+    overlay.Position = UDim2.fromScale(0, 0)
+    overlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    overlay.BorderSizePixel = 0
+    overlay.Visible = false
+    overlay.ZIndex = 0
+    overlay.Parent = gui
+    DE._ui.overlay = overlay
+
+    local overlayTitle = mk('TextLabel', {
+        Size = UDim2.new(1, 0, 0, 40),
+        Position = UDim2.new(0, 0, 0.06, 0),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        TextSize = 28,
+        TextColor3 = Color3.fromRGB(255, 255, 255),
+        Text = 'DE Auto Delivery',
+    }, overlay)
+    DE._ui.overlayTitle = overlayTitle
+
+    local function makeBigLabel(yScale, text)
+        local l = mk('TextLabel', {
+            Size = UDim2.new(1, 0, 0, 30),
+            Position = UDim2.new(0, 0, yScale, 0),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.Code,
+            TextSize = 24,
+            TextColor3 = Color3.fromRGB(200, 255, 200),
+            Text = text,
+        }, overlay)
+        return l
+    end
+
+    local bigLabels = {}
+    local bigKeys = { 'money', 'rate', 'timer', 'fps', 'ping', 'players', 'status' }
+    local bigY = { 0.14, 0.21, 0.28, 0.35, 0.42, 0.49, 0.56 }
+    for i, k in ipairs(bigKeys) do
+        bigLabels[k] = makeBigLabel(bigY[i], k .. ': --')
+    end
+    DE._ui.bigLabels = bigLabels
+
+    -- frame
     local frame = mk('Frame', {
         Name = 'Main',
-        Size = UDim2.fromOffset(220, 130),
+        Size = UDim2.fromOffset(260, 180),
         Position = UDim2.new(0, 20, 0, 20),
         BackgroundColor3 = Color3.fromRGB(18, 18, 20),
         BorderSizePixel = 0,
@@ -470,35 +584,92 @@ local function buildUI()
         Draggable = true,
     }, gui)
     DE._ui.frame = frame
-
     mk('UICorner', { CornerRadius = UDim.new(0, 6) }, frame)
     mk('UIStroke', { Color = Color3.fromRGB(60, 60, 68), Thickness = 1 }, frame)
 
+    local uiScale = Instance.new('UIScale')
+    uiScale.Scale = 0.85
+    uiScale.Parent = frame
+    TS:Create(uiScale, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+    -- title
     local title = mk('TextLabel', {
-        Size = UDim2.new(1, -12, 0, 20),
-        Position = UDim2.new(0, 8, 0, 6),
+        Size = UDim2.new(1, -12, 0, 18),
+        Position = UDim2.new(0, 8, 0, 4),
         BackgroundTransparency = 1,
         Font = Enum.Font.Code,
         TextSize = 13,
         TextColor3 = Color3.fromRGB(220, 220, 225),
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = 'DE AutoDelivery',
+        Text = 'DE Auto Delivery  v4',
     }, frame)
     DE._ui.title = title
 
     local statusDot = mk('Frame', {
         Size = UDim2.fromOffset(8, 8),
-        Position = UDim2.new(1, -18, 0, 12),
+        Position = UDim2.new(1, -18, 0, 9),
         BackgroundColor3 = Color3.fromRGB(90, 90, 96),
         BorderSizePixel = 0,
     }, frame)
     mk('UICorner', { CornerRadius = UDim.new(1, 0) }, statusDot)
     DE._ui.dot = statusDot
 
-    -- delivery toggle
+    -- tab bar
+    local tabBar = mk('Frame', {
+        Size = UDim2.new(1, -16, 0, 24),
+        Position = UDim2.new(0, 8, 0, 26),
+        BackgroundTransparency = 1,
+    }, frame)
+    local tabs = { 'Main', 'Config', 'Keys' }
+    local tabBtns = {}
+    local panels = {}
+    for i, tname in ipairs(tabs) do
+        local tb = mk('TextButton', {
+            Size = UDim2.new(1/3, -4, 1, 0),
+            Position = UDim2.new((i-1)/3, 2, 0, 0),
+            BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+            BorderSizePixel = 0,
+            Font = Enum.Font.Code,
+            TextSize = 11,
+            TextColor3 = Color3.fromRGB(200, 200, 210),
+            Text = tname,
+            AutoButtonColor = false,
+        }, tabBar)
+        mk('UICorner', { CornerRadius = UDim.new(0, 4) }, tb)
+        tabBtns[tname] = tb
+    end
+
+    local contentY = 54
+    local contentH = 126
+    for _, tname in ipairs(tabs) do
+        local p = mk('Frame', {
+            Size = UDim2.new(1, -16, 0, contentH),
+            Position = UDim2.new(0, 8, 0, contentY),
+            BackgroundTransparency = 1,
+            Visible = (tname == 'Main'),
+        }, frame)
+        panels[tname] = p
+    end
+
+    local function showTab(name)
+        for _, tname in ipairs(tabs) do
+            panels[tname].Visible = (tname == name)
+            local tb = tabBtns[tname]
+            TS:Create(tb, TweenInfo.new(0.1), { BackgroundColor3 = (tname == name) and Color3.fromRGB(34,120,70) or Color3.fromRGB(40,40,46) }):Play()
+        end
+    end
+    for _, tname in ipairs(tabs) do
+        tabBtns[tname].MouseButton1Click:Connect(function() showTab(tname) end)
+    end
+    showTab('Main')
+
+    -- ============================================================
+    -- Main panel
+    -- ============================================================
+    local main = panels['Main']
     local btn = mk('TextButton', {
-        Size = UDim2.new(1, -16, 0, 32),
-        Position = UDim2.new(0, 8, 0, 34),
+        Size = UDim2.new(1, 0, 0, 28),
+        Position = UDim2.new(0, 0, 0, 0),
         BackgroundColor3 = Color3.fromRGB(40, 40, 46),
         BorderSizePixel = 0,
         Font = Enum.Font.Code,
@@ -506,38 +677,293 @@ local function buildUI()
         TextColor3 = Color3.fromRGB(230, 230, 235),
         Text = 'Delivery: OFF',
         AutoButtonColor = false,
-    }, frame)
+    }, main)
     mk('UICorner', { CornerRadius = UDim.new(0, 4) }, btn)
     mk('UIStroke', { Color = Color3.fromRGB(70, 70, 78), Thickness = 1 }, btn)
     DE._ui.btn = btn
 
-    -- anti-afk toggle
     local afkBtn = mk('TextButton', {
-        Size = UDim2.new(1, -16, 0, 32),
-        Position = UDim2.new(0, 8, 0, 72),
+        Size = UDim2.new(1, 0, 0, 24),
+        Position = UDim2.new(0, 0, 0, 32),
         BackgroundColor3 = Color3.fromRGB(40, 40, 46),
         BorderSizePixel = 0,
         Font = Enum.Font.Code,
-        TextSize = 14,
+        TextSize = 12,
         TextColor3 = Color3.fromRGB(230, 230, 235),
         Text = 'Anti-AFK: ON',
         AutoButtonColor = false,
-    }, frame)
+    }, main)
     mk('UICorner', { CornerRadius = UDim.new(0, 4) }, afkBtn)
     mk('UIStroke', { Color = Color3.fromRGB(70, 70, 78), Thickness = 1 }, afkBtn)
     DE._ui.afkBtn = afkBtn
 
+    local renderBtn = mk('TextButton', {
+        Size = UDim2.new(0.62, -4, 0, 22),
+        Position = UDim2.new(0, 0, 0, 60),
+        BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+        BorderSizePixel = 0,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(230, 230, 235),
+        Text = '3D Render: ON',
+        AutoButtonColor = false,
+    }, main)
+    mk('UICorner', { CornerRadius = UDim.new(0, 4) }, renderBtn)
+    DE._ui.renderBtn = renderBtn
+
+    local colorBtn = mk('TextButton', {
+        Size = UDim2.new(0.38, -4, 0, 22),
+        Position = UDim2.new(0.62, 4, 0, 60),
+        BackgroundColor3 = Color3.fromRGB(20, 20, 24),
+        BorderSizePixel = 0,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(230, 230, 235),
+        Text = 'Black',
+        AutoButtonColor = false,
+    }, main)
+    mk('UICorner', { CornerRadius = UDim.new(0, 4) }, colorBtn)
+    DE._ui.colorBtn = colorBtn
+
     local hint = mk('TextLabel', {
-        Size = UDim2.new(1, -16, 0, 14),
-        Position = UDim2.new(0, 8, 0, 108),
+        Size = UDim2.new(1, 0, 0, 14),
+        Position = UDim2.new(0, 0, 0, 86),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Code,
+        TextSize = 10,
+        TextColor3 = Color3.fromRGB(130, 130, 138),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = 'RShift = delivery  ·  Insert = minimize',
+    }, main)
+    DE._ui.hint = hint
+
+    local unloadBtn = mk('TextButton', {
+        Size = UDim2.new(1, 0, 0, 20),
+        Position = UDim2.new(0, 0, 0, 104),
+        BackgroundColor3 = Color3.fromRGB(52, 24, 28),
+        BorderSizePixel = 0,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(255, 150, 150),
+        Text = 'UNLOAD',
+        AutoButtonColor = false,
+    }, main)
+    mk('UICorner', { CornerRadius = UDim.new(0, 4) }, unloadBtn)
+    DE._ui.unloadBtn = unloadBtn
+
+    local minBtn = mk('TextButton', {
+        Name = 'Min',
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -8, 0, 8),
+        Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+        BorderSizePixel = 0,
+        Text = '–',
+        TextColor3 = Color3.fromRGB(200, 200, 210),
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        AutoButtonColor = false,
+    }, frame)
+    mk('UICorner', { CornerRadius = UDim.new(0, 4) }, minBtn)
+    DE._ui.minBtn = minBtn
+
+    -- ============================================================
+    -- Config panel
+    -- ============================================================
+    local config = panels['Config']
+    local function makeToggle(y, label, getter, setter)
+        local t = mk('TextButton', {
+            Size = UDim2.new(1, 0, 0, 24),
+            Position = UDim2.new(0, 0, 0, y),
+            BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+            BorderSizePixel = 0,
+            Font = Enum.Font.Code,
+            TextSize = 11,
+            TextColor3 = Color3.fromRGB(230, 230, 235),
+            Text = label .. ': ' .. (getter() and 'ON' or 'OFF'),
+            AutoButtonColor = false,
+        }, config)
+        mk('UICorner', { CornerRadius = UDim.new(0, 4) }, t)
+        t.MouseButton1Click:Connect(function()
+            setter(not getter())
+            t.Text = label .. ': ' .. (getter() and 'ON' or 'OFF')
+            TS:Create(t, TweenInfo.new(0.1), { BackgroundColor3 = getter() and Color3.fromRGB(34,120,70) or Color3.fromRGB(40,40,46) }):Play()
+        end)
+        return t
+    end
+
+    DE._config = DE._config or { streaming = true, quality = true, statsHud = true }
+    makeToggle(0, 'Low Streaming Radius', function() return DE._config.streaming end, function(v)
+        DE._config.streaming = v
+        pcall(function()
+            if v then
+                workspace.StreamingMinRadius = 64
+                workspace.StreamingTargetRadius = 320
+            else
+                workspace.StreamingMinRadius = 128
+                workspace.StreamingTargetRadius = 1050
+            end
+        end)
+    end)
+    makeToggle(28, 'Low Quality (Level01)', function() return DE._config.quality end, function(v)
+        DE._config.quality = v
+        pcall(function()
+            settings().Rendering.QualityLevel = v and Enum.QualityLevel.Level01 or Enum.QualityLevel.Automatic
+        end)
+    end)
+    makeToggle(56, 'Stats HUD Visible', function() return DE._config.statsHud end, function(v)
+        DE._config.statsHud = v
+        if DE._ui.statsHud then DE._ui.statsHud.Visible = v end
+    end)
+
+    -- ============================================================
+    -- Keys panel
+    -- ============================================================
+    local keys = panels['Keys']
+    DE._keybinds = DE._keybinds or { delivery = Enum.KeyCode.RightShift, minimize = Enum.KeyCode.Insert }
+    local keyFeatures = { { 'delivery', 'Delivery Toggle' }, { 'minimize', 'Minimize' } }
+    local rebindTarget = nil
+    local keyBtns = {}
+    for i, kf in ipairs(keyFeatures) do
+        local fname, flabel = kf[1], kf[2]
+        local kb = mk('TextButton', {
+            Size = UDim2.new(1, 0, 0, 24),
+            Position = UDim2.new(0, 0, 0, (i-1)*28),
+            BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+            BorderSizePixel = 0,
+            Font = Enum.Font.Code,
+            TextSize = 11,
+            TextColor3 = Color3.fromRGB(230, 230, 235),
+            Text = flabel .. ': ' .. tostring(DE._keybinds[fname].Name),
+            AutoButtonColor = false,
+        }, keys)
+        mk('UICorner', { CornerRadius = UDim.new(0, 4) }, kb)
+        keyBtns[fname] = { btn = kb, label = flabel }
+        kb.MouseButton1Click:Connect(function()
+            rebindTarget = fname
+            kb.Text = flabel .. ': press a key...'
+        end)
+    end
+    DE._ui.keyBtns = keyBtns
+    -- rebind listener
+    DE._rebindConn = UIS.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if rebindTarget and input.KeyCode ~= Enum.KeyCode.Unknown then
+            DE._keybinds[rebindTarget] = input.KeyCode
+            local info = keyBtns[rebindTarget]
+            if info then
+                info.btn.Text = info.label .. ': ' .. tostring(input.KeyCode.Name)
+            end
+            rebindTarget = nil
+        end
+    end)
+
+    -- Dynamic island
+    local island = Instance.new('Frame')
+    island.Name = 'Island'
+    island.AnchorPoint = Vector2.new(0.5, 0)
+    island.Position = UDim2.new(0.5, 0, 0, 8)
+    island.Size = UDim2.fromOffset(58, 32)
+    island.BackgroundColor3 = Color3.fromRGB(5, 7, 9)
+    island.BackgroundTransparency = 0.05
+    island.BorderSizePixel = 0
+    island.Visible = false
+    island.Parent = gui
+    Instance.new('UICorner', island).CornerRadius = UDim.new(0, 16)
+    mk('UIStroke', { Color = Color3.fromRGB(42, 52, 62), Thickness = 1 }, island)
+    local islandDot = Instance.new('Frame')
+    islandDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    islandDot.Position = UDim2.new(0, 16, 0.5, 0)
+    islandDot.Size = UDim2.fromOffset(7, 7)
+    islandDot.BackgroundColor3 = Color3.fromRGB(80, 220, 130)
+    islandDot.BorderSizePixel = 0
+    islandDot.Parent = island
+    Instance.new('UICorner', islandDot).CornerRadius = UDim.new(0, 4)
+    local islandText = mk('TextLabel', {
+        Size = UDim2.new(1, -32, 1, 0),
+        Position = UDim2.new(0, 28, 0, 0),
         BackgroundTransparency = 1,
         Font = Enum.Font.Code,
         TextSize = 11,
-        TextColor3 = Color3.fromRGB(130, 130, 138),
+        TextColor3 = Color3.fromRGB(230, 230, 235),
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = 'RShift = delivery toggle',
-    }, frame)
-    DE._ui.hint = hint
+        Text = '-- FPS  ·  -- ms',
+    }, island)
+    local islandClick = Instance.new('TextButton')
+    islandClick.Name = 'Click'
+    islandClick.BackgroundTransparency = 1
+    islandClick.Size = UDim2.fromScale(1, 1)
+    islandClick.Text = ''
+    islandClick.Parent = island
+    DE._ui.island = island
+    DE._ui.islandText = islandText
+
+    local function setMenuVisible(visible)
+        if visible then
+            island.Visible = false
+            frame.Visible = true
+        else
+            frame.Visible = false
+            island.Visible = true
+            island.Size = UDim2.fromOffset(58, 32)
+            TS:Create(island, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = UDim2.fromOffset(196, 34),
+            }):Play()
+        end
+    end
+    DE._ui.setMenuVisible = setMenuVisible
+    minBtn.MouseButton1Click:Connect(function() setMenuVisible(false) end)
+    islandClick.MouseButton1Click:Connect(function() setMenuVisible(true) end)
+
+    -- 3D rendering toggle
+    DE._3dEnabled = true
+    DE._3dColor = Color3.fromRGB(0, 0, 0)
+
+    local function updateOverlayTextColors()
+        local dark = (DE._3dColor == Color3.fromRGB(255, 255, 255))
+        local c = dark and Color3.fromRGB(20, 20, 20) or Color3.fromRGB(200, 255, 200)
+        local titleC = dark and Color3.fromRGB(10, 10, 10) or Color3.fromRGB(255, 255, 255)
+        if DE._ui.overlayTitle then DE._ui.overlayTitle.TextColor3 = titleC end
+        if DE._ui.bigLabels then
+            for _, l in pairs(DE._ui.bigLabels) do
+                l.TextColor3 = c
+            end
+        end
+    end
+
+    local function set3dRendering(enabled)
+        DE._3dEnabled = enabled
+        pcall(function() RunService:Set3dRenderingEnabled(enabled) end)
+        overlay.Visible = not enabled
+        if enabled then DE._3dColor = Color3.fromRGB(0, 0, 0) end
+        overlay.BackgroundColor3 = DE._3dColor
+        renderBtn.Text = '3D Render: ' .. (enabled and 'ON' or 'OFF')
+        colorBtn.Text = (DE._3dColor == Color3.fromRGB(0, 0, 0)) and 'Black' or 'White'
+        updateOverlayTextColors()
+    end
+    DE._ui.set3dRendering = set3dRendering
+
+    colorBtn.MouseButton1Click:Connect(function()
+        if DE._3dColor == Color3.fromRGB(0, 0, 0) then
+            DE._3dColor = Color3.fromRGB(255, 255, 255)
+        else
+            DE._3dColor = Color3.fromRGB(0, 0, 0)
+        end
+        overlay.BackgroundColor3 = DE._3dColor
+        colorBtn.Text = (DE._3dColor == Color3.fromRGB(0, 0, 0)) and 'Black' or 'White'
+        if not DE._3dEnabled then overlay.BackgroundColor3 = DE._3dColor end
+        updateOverlayTextColors()
+    end)
+
+    renderBtn.MouseButton1Click:Connect(function()
+        set3dRendering(not DE._3dEnabled)
+    end)
+
+    unloadBtn.MouseButton1Click:Connect(function()
+        if type(Env[CLEANUP_KEY]) == 'function' then
+            pcall(Env[CLEANUP_KEY])
+        end
+    end)
 
     local function paint()
         local on = DE.Enabled
@@ -555,29 +981,125 @@ local function buildUI()
     end
     DE._ui.paint = paint
 
-    btn.MouseButton1Click:Connect(function()
-        DE.Toggle()
-        paint()
-    end)
-    btn.MouseEnter:Connect(function()
-        TS:Create(btn, TweenInfo.new(0.1), { BackgroundColor3 = DE.Enabled and Color3.fromRGB(40, 140, 82) or Color3.fromRGB(52, 52, 60) }):Play()
-    end)
-    btn.MouseLeave:Connect(function()
-        paint()
-    end)
-
-    afkBtn.MouseButton1Click:Connect(function()
-        DE.ToggleAntiAfk()
-        paint()
-    end)
-    afkBtn.MouseEnter:Connect(function()
-        TS:Create(afkBtn, TweenInfo.new(0.1), { BackgroundColor3 = DE.AntiAfkEnabled and Color3.fromRGB(40, 140, 82) or Color3.fromRGB(52, 52, 60) }):Play()
-    end)
-    afkBtn.MouseLeave:Connect(function()
-        paint()
-    end)
+    btn.MouseButton1Click:Connect(function() DE.Toggle(); paint() end)
+    afkBtn.MouseButton1Click:Connect(function() DE.ToggleAntiAfk(); paint() end)
 
     paint()
+end
+
+local function buildStatsHud()
+    local gui = DE._ui.gui
+    if not gui then return end
+    local hud = Instance.new('Frame')
+    hud.Name = 'StatsHud'
+    hud.AnchorPoint = Vector2.new(1, 0)
+    hud.Position = UDim2.new(1, -12, 0, 12)
+    hud.Size = UDim2.fromOffset(170, 160)
+    hud.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
+    hud.BackgroundTransparency = 0.25
+    hud.BorderSizePixel = 0
+    hud.Parent = gui
+    DE._ui.statsHud = hud
+    mk('UICorner', { CornerRadius = UDim.new(0, 6) }, hud)
+    mk('UIStroke', { Color = Color3.fromRGB(60, 60, 68), Thickness = 1 }, hud)
+
+    local function mkLabel(y, text)
+        local l = mk('TextLabel', {
+            Size = UDim2.new(1, -12, 0, 16),
+            Position = UDim2.new(0, 6, 0, y),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.Code,
+            TextSize = 12,
+            TextColor3 = Color3.fromRGB(220, 220, 225),
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Text = text,
+        }, hud)
+        return l
+    end
+
+    DE._stats = {
+        user = mkLabel(4, 'User: ' .. plr.Name),
+        money = mkLabel(22, 'Money: 0'),
+        rate = mkLabel(40, '$/hr: 0'),
+        timer = mkLabel(58, 'Time: 00:00'),
+        fps = mkLabel(76, 'FPS: 0'),
+        ping = mkLabel(94, 'Ping: 0 ms'),
+        players = mkLabel(112, 'Players: 0'),
+        status = mkLabel(130, 'Status: idle'),
+    }
+end
+
+DE._startMoney = 0
+DE._runStart = nil
+local _fps = 0
+local _fpsAccum = 0
+local _fpsFrames = 0
+local _statsAccum = 0
+
+local function updateStats()
+    local s = DE._stats
+    if not s then return end
+    local ok, ping = pcall(function() return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue() end)
+    if not ok then ping = 0 end
+
+    local m = getMoney()
+    if m then
+        s.money.Text = 'Money: ' .. tostring(m)
+        if DE._ui.bigLabels and DE._ui.bigLabels.money then DE._ui.bigLabels.money.Text = 'Money: ' .. tostring(m) end
+        if DE._runStart and DE.Enabled then
+            local gained = m - (DE._startMoney or m)
+            local elapsed = math.max(tick() - DE._runStart, 0.001)
+            local rate = math.floor((gained / elapsed) * 3600)
+            s.rate.Text = '$/hr: ' .. tostring(rate)
+            if DE._ui.bigLabels and DE._ui.bigLabels.rate then DE._ui.bigLabels.rate.Text = '$/hr: ' .. tostring(rate) end
+        end
+    end
+
+    if DE._runStart then
+        local el = math.floor(tick() - DE._runStart)
+        local mm = math.floor(el / 60)
+        local ss = el % 60
+        s.timer.Text = string.format('Time: %02d:%02d', mm, ss)
+        if DE._ui.bigLabels and DE._ui.bigLabels.timer then DE._ui.bigLabels.timer.Text = string.format('Time: %02d:%02d', mm, ss) end
+    end
+
+    s.fps.Text = 'FPS: ' .. tostring(_fps)
+    s.ping.Text = 'Ping: ' .. tostring(math.floor(ping or 0)) .. ' ms'
+    s.players.Text = 'Players: ' .. tostring(#Plrs:GetPlayers())
+    s.status.Text = 'Status: ' .. (DE.Enabled and 'running' or 'idle')
+
+    if DE._ui.islandText then
+        DE._ui.islandText.Text = string.format('%d FPS  ·  %d ms', _fps, math.floor(ping or 0))
+    end
+    if DE._ui.bigLabels then
+        DE._ui.bigLabels.fps.Text = 'FPS: ' .. tostring(_fps)
+        DE._ui.bigLabels.ping.Text = 'Ping: ' .. tostring(math.floor(ping or 0)) .. ' ms'
+        DE._ui.bigLabels.players.Text = 'Players: ' .. tostring(#Plrs:GetPlayers())
+        DE._ui.bigLabels.status.Text = 'Status: ' .. (DE.Enabled and 'running' or 'idle')
+    end
+end
+
+local _fpsLast = tick()
+local _fpsCount = 0
+RunService.RenderStepped:Connect(function()
+    _fpsCount = _fpsCount + 1
+    local now = tick()
+    if now - _fpsLast >= 1 then
+        _fps = _fpsCount
+        _fpsCount = 0
+        _fpsLast = now
+    end
+end)
+
+local function startStatsLoop()
+    if DE._statsConn then DE._statsConn:Disconnect() end
+    _statsAccum = 0
+    DE._statsConn = RunService.Heartbeat:Connect(function(dt)
+        _statsAccum = _statsAccum + (dt or 0)
+        if _statsAccum < 0.25 then return end
+        _statsAccum = 0
+        pcall(updateStats)
+    end)
 end
 
 function DE.DestroyUI()
@@ -591,6 +1113,8 @@ end
 function DE.Start()
     if DE._loopRunning then return end
     DE.Enabled = true
+    DE._startMoney = getMoney() or 0
+    DE._runStart = tick()
 
     startAntiAfk()
     table.insert(DE._conns, RunService.Heartbeat:Connect(onHeartbeat))
@@ -617,12 +1141,13 @@ function DE.Start()
         end
     end)
     if DE._ui.paint then DE._ui.paint() end
-    print('[DE] enabled')
+    print('[DE] v4 MODIFIED enabled')
 end
 
 function DE.Stop()
     DE.Enabled = false
     DE._loopRunning = false
+    DE._runStart = nil
     for _, c in ipairs(DE._conns) do pcall(function() c:Disconnect() end) end
     DE._conns = {}
     resetAll()
@@ -636,20 +1161,48 @@ function DE.Toggle()
 end
 
 -- ============================================================
--- Keybind (delivery only)
--- ============================================================
+-- Keybind (delivery + minimize)
+-- ===========================================================
+DE._keybinds = DE._keybinds or { delivery = Enum.KeyCode.RightShift, minimize = Enum.KeyCode.Insert }
 DE._keyConn = UIS.InputBegan:Connect(function(input, gp)
     if gp then return end
-    if input.KeyCode == Enum.KeyCode.RightShift then
+    local kb = DE._keybinds
+    if input.KeyCode == kb.delivery then
         DE.Toggle()
         if DE._ui.paint then DE._ui.paint() end
+    elseif input.KeyCode == kb.minimize then
+        if DE._ui.setMenuVisible then
+            DE._ui.setMenuVisible(DE._ui.island and DE._ui.island.Visible)
+        end
     end
 end)
 
 -- ============================================================
+-- Cleanup (unload)
+-- ============================================================
+local function cleanup()
+    pcall(function() DE.Stop() end)
+    stopAntiAfk()
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    if DE._statsConn then pcall(function() DE._statsConn:Disconnect() end) end
+    if DE._keyConn then pcall(function() DE._keyConn:Disconnect() end) end
+    DE.DestroyUI()
+    if Env[CLEANUP_KEY] == cleanup then Env[CLEANUP_KEY] = nil end
+end
+Env[CLEANUP_KEY] = cleanup
+
+-- ============================================================
 -- Boot
 -- ============================================================
+pcall(function()
+    workspace.StreamingMinRadius = 64
+    workspace.StreamingTargetRadius = 320
+    settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+end)
+
 buildUI()
+buildStatsHud()
+startStatsLoop()
 DE.Enabled = false
-DE._ui.paint()
+if DE._ui.paint then DE._ui.paint() end
 startAntiAfk()
