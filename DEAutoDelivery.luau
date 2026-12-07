@@ -1,5 +1,5 @@
 --!nocheck
--- DEAutoDelivery v4 — toggle UI + guarded teleport + independent anti-AFK
+-- DEAutoDelivery v7 — toggle UI + guarded teleport + independent anti-AFK
 -- Anti-AFK ported from twvl/Anti-AFK (dx9bloob): presses + releases Space every
 -- 1 second, and disables the game's Idled handlers.
 -- Requires: getgenv, getconnections (optional), VirtualInputManager
@@ -22,6 +22,7 @@ local RunService = game:GetService('RunService')
 local CS = game:GetService('CollectionService')
 local RS = game:GetService('ReplicatedStorage')
 local VIM = game:GetService('VirtualInputManager')
+local VU = game:GetService('VirtualUser')
 local UIS = game:GetService('UserInputService')
 local TS = game:GetService('TweenService')
 
@@ -38,17 +39,11 @@ local towablesData = require(RS.Modules.Shared.DataManager.Data.TowablesData)
 local vehicleData = require(RS.Modules.Shared.DataManager.Data.VehicleData)
 local tpGuard = require(RS.Modules.Client.Exploit.VehicleTeleportDetectionController)
 
--- Anti-AFK cadence (seconds) and key, matching twvl/Anti-AFK's main.py:
---   while True: keyboard.press('space'); keyboard.release('space'); sleep(1)
-local AFK_PULSE_INTERVAL = 1
-local AFK_KEY = Enum.KeyCode.Space
-
 local DE = {
     Enabled = false,
     AntiAfkEnabled = true,
     _conns = {},
     _loopRunning = false,
-    _authPending = false,
     _hover = nil, _hoverPart = nil,
     _carId = nil, _trailerId = nil, _checked = false,
     _spawnAt = nil, _trailerAt = nil, _retryAt = nil,
@@ -57,6 +52,7 @@ local DE = {
     _lastTp = nil, _lastChar = nil, _lastState = nil,
     _afkThread = nil, _afkToken = nil, _afkConn = nil, _keyConn = nil,
     _ui = {},
+    _theme = { accent = Color3.fromRGB(34, 120, 70), glass = false },
 }
 getgenv().DEAutoDelivery = DE
 
@@ -98,21 +94,17 @@ end
 -- ============================================================
 local function guardedTeleport(carModel, weightPart, cf, trailer, offset)
     local chassis = vehicles.getActiveChassisController()
-    if DE._authPending then return false end
-    DE._authPending = true
-
     if chassis then chassis.Teleporting = true end
+
+    task.defer(function()
+        if chassis then chassis.Teleporting = false end
+    end)
+
     tpGuard.AuthorizeNextTeleport()
-
     carModel.PrimaryPart = weightPart
-    weightPart.Anchored = false
     carModel:SetPrimaryPartCFrame(cf)
-
-    if trailer and trailer.Parent then
-        RunService.Heartbeat:Wait()
-        trailer:PivotTo(cf * offset)
-        RunService.Heartbeat:Wait()
-    end
+    if trailer and trailer.Parent then trailer:PivotTo(cf * offset) end
+    weightPart.Anchored = false
 
     for _, model in ipairs({carModel, trailer}) do
         if model then
@@ -124,9 +116,6 @@ local function guardedTeleport(carModel, weightPart, cf, trailer, offset)
             end
         end
     end
-
-    if chassis then chassis.Teleporting = false end
-    DE._authPending = false
     return true
 end
 
@@ -313,7 +302,17 @@ local function step()
 
     if not target then return end
 
-    local pos = target + Vector3.new(0, math.min(3.5, deliveryUtil.GetPickupRadius() / 2), 0)
+    local offsetY = 8
+    local _car = vehicleUtil.getPlayerData(plr)
+    if _car and _car.Model and _car.Model.Parent then
+        local h = _car.Model:GetExtentsSize().Y
+        local trailer = towablesUtil.GetAttachedTrailerFromVehicle(_car.Model)
+        if trailer and trailer.Parent then
+            h = math.max(h, trailer:GetExtentsSize().Y)
+        end
+        offsetY = math.clamp(h / 2 + 2, 4, 9)
+    end
+    local pos = target + Vector3.new(0, offsetY, 0)
     local part = hum.SeatPart or hrp
 
     if target ~= DE._curTarget or phase ~= DE._curPhase
@@ -340,14 +339,20 @@ local function step()
 
     if loc == DE._curLoc and tick() - DE._progressAt > timeout then
         RS.Remotes.DeliveryLocationLeft:FireServer(loc)
-        if not tp(CFrame.new(target + Vector3.new(deliveryUtil.GetPickupRadius() + 8, 3.5, 0))) then return end
+        if not tp(CFrame.new(target + Vector3.new(deliveryUtil.GetPickupRadius() + 8, offsetY, 0))) then return end
         DE._curTarget, DE._curLoc, DE._lastFire = nil, nil, nil
         DE._progressAt, DE._retryAt = tick(), tick() + 0.5
         return
     end
 
     local busy = state and ((phase == 'drop' and state.IsDropping) or (phase ~= 'drop' and state.IsCollecting))
-    if loc ~= DE._curLoc or (not busy and tick() - (DE._lastFire or 0) > 2) then
+    -- Delay the drop interaction so the server registers travel time instead of
+    -- awarding $0 for an impossibly fast teleport delivery.
+    local canInteract = true
+    if phase == 'drop' and (tick() - (DE._lastTp or 0)) < 4 then
+        canInteract = false
+    end
+    if canInteract and (loc ~= DE._curLoc or (not busy and tick() - (DE._lastFire or 0) > 2)) then
         RS.Remotes.DeliveryLocationInteracted:FireServer(loc)
         DE._curLoc, DE._lastFire = loc, tick()
     end
@@ -377,8 +382,7 @@ end
 -- idle timer never trips. Real key events (not VirtualUser clicks) are what
 -- Roblox counts as user input, which is why the old right-click pulse failed.
 -- While driving, Space is ignored by the vehicle seat, so it is harmless.
-local function afkPulse()
-    -- Keep the game's Idled handlers disabled.
+local function disableIdledHandlers()
     if getconnections then
         pcall(function()
             for _, c in ipairs(getconnections(plr.Idled)) do
@@ -386,70 +390,25 @@ local function afkPulse()
             end
         end)
     end
-    local ok = pcall(function()
-        VIM:SendKeyEvent(true, AFK_KEY, false, game)
-        VIM:SendKeyEvent(false, AFK_KEY, false, game)
+end
+
+local function afkPulse()
+    disableIdledHandlers()
+    pcall(function()
+        VU:CaptureController()
+        VU:ClickButton2(Vector2.zero)
     end)
-    if ok then return true end
-
-    -- Fallbacks for executors that block VirtualInputManager.
-    if mousemoverel then
-        local moved = pcall(mousemoverel, 1, 0)
-        if moved then return true end
-    end
-
-    local char = plr.Character
-    local hum = char and char:FindFirstChildOfClass('Humanoid')
-    if hum then
-        hum.Jump = true
-        return true
-    end
-    return false
 end
 
 local function startAntiAfk()
     DE.AntiAfkEnabled = true
-
-    -- A live loop is already pulsing; just make sure the listener exists.
-    if DE._afkThread and coroutine.status(DE._afkThread) ~= 'dead' and DE._afkToken then
-        if not DE._afkConn then
-            DE._afkConn = plr.Idled:Connect(afkPulse)
-        end
-        return
-    end
-
-    if getconnections then
-        pcall(function()
-            for _, c in ipairs(getconnections(plr.Idled)) do
-                pcall(function() c:Disable() end)
-            end
-        end)
-    end
-
+    disableIdledHandlers()
     if DE._afkConn then pcall(function() DE._afkConn:Disconnect() end) end
     DE._afkConn = plr.Idled:Connect(afkPulse)
-
-    -- NOTE: task.spawn runs the function immediately, so the loop must not
-    -- test DE._afkThread (it is only assigned after spawn returns). A token
-    -- created *before* spawning is the cancel handle.
-    local token = {}
-    DE._afkToken = token
-    DE._afkThread = task.spawn(function()
-        while DE._afkToken == token and DE.AntiAfkEnabled do
-            afkPulse()
-            task.wait(AFK_PULSE_INTERVAL)
-        end
-        if DE._afkToken == token then
-            DE._afkToken = nil
-            DE._afkThread = nil
-        end
-    end)
 end
 
 local function stopAntiAfk()
     DE.AntiAfkEnabled = false
-    DE._afkToken = nil
-    DE._afkThread = nil
     if DE._afkConn then pcall(function() DE._afkConn:Disconnect() end) end
     DE._afkConn = nil
 end
@@ -585,7 +544,7 @@ local function buildUI()
     }, gui)
     DE._ui.frame = frame
     mk('UICorner', { CornerRadius = UDim.new(0, 6) }, frame)
-    mk('UIStroke', { Color = Color3.fromRGB(60, 60, 68), Thickness = 1 }, frame)
+    DE._ui.frameStroke = mk('UIStroke', { Color = Color3.fromRGB(60, 60, 68), Thickness = 1 }, frame)
 
     local uiScale = Instance.new('UIScale')
     uiScale.Scale = 0.85
@@ -601,7 +560,7 @@ local function buildUI()
         TextSize = 13,
         TextColor3 = Color3.fromRGB(220, 220, 225),
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = 'DE Auto Delivery  v4',
+        Text = 'DE Auto Delivery  v7',
     }, frame)
     DE._ui.title = title
 
@@ -620,13 +579,13 @@ local function buildUI()
         Position = UDim2.new(0, 8, 0, 26),
         BackgroundTransparency = 1,
     }, frame)
-    local tabs = { 'Main', 'Config', 'Keys' }
+    local tabs = { 'Main', 'Config', 'Keys', 'Theme' }
     local tabBtns = {}
     local panels = {}
     for i, tname in ipairs(tabs) do
         local tb = mk('TextButton', {
-            Size = UDim2.new(1/3, -4, 1, 0),
-            Position = UDim2.new((i-1)/3, 2, 0, 0),
+            Size = UDim2.new(1/4, -4, 1, 0),
+            Position = UDim2.new((i-1)/4, 2, 0, 0),
             BackgroundColor3 = Color3.fromRGB(40, 40, 46),
             BorderSizePixel = 0,
             Font = Enum.Font.Code,
@@ -652,10 +611,12 @@ local function buildUI()
     end
 
     local function showTab(name)
+        DE._ui.currentTab = name
         for _, tname in ipairs(tabs) do
             panels[tname].Visible = (tname == name)
             local tb = tabBtns[tname]
-            TS:Create(tb, TweenInfo.new(0.1), { BackgroundColor3 = (tname == name) and Color3.fromRGB(34,120,70) or Color3.fromRGB(40,40,46) }):Play()
+            local inactive = Color3.new(DE._theme.accent.R * 0.28, DE._theme.accent.G * 0.28, DE._theme.accent.B * 0.28)
+            TS:Create(tb, TweenInfo.new(0.1), { BackgroundColor3 = (tname == name) and DE._theme.accent or inactive }):Play()
         end
     end
     for _, tname in ipairs(tabs) do
@@ -792,7 +753,7 @@ local function buildUI()
         return t
     end
 
-    DE._config = DE._config or { streaming = true, quality = true, statsHud = true }
+    DE._config = DE._config or { streaming = false, quality = true, statsHud = true }
     makeToggle(0, 'Low Streaming Radius', function() return DE._config.streaming end, function(v)
         DE._config.streaming = v
         pcall(function()
@@ -845,6 +806,7 @@ local function buildUI()
         end)
     end
     DE._ui.keyBtns = keyBtns
+    DE._ui.tabBtns = tabBtns
     -- rebind listener
     DE._rebindConn = UIS.InputBegan:Connect(function(input, gp)
         if gp then return end
@@ -856,6 +818,88 @@ local function buildUI()
             end
             rebindTarget = nil
         end
+    end)
+
+    -- Theme panel
+    -- ============================================================
+    local theme = panels['Theme']
+    local themeColors = {
+        { name = 'Green', color = Color3.fromRGB(34, 120, 70) },
+        { name = 'Blue', color = Color3.fromRGB(40, 100, 200) },
+        { name = 'Purple', color = Color3.fromRGB(120, 60, 180) },
+        { name = 'Pink', color = Color3.fromRGB(200, 80, 140) },
+        { name = 'Orange', color = Color3.fromRGB(220, 130, 40) },
+        { name = 'Red', color = Color3.fromRGB(200, 60, 60) },
+        { name = 'Cyan', color = Color3.fromRGB(40, 180, 180) },
+        { name = 'Yellow', color = Color3.fromRGB(200, 180, 40) },
+    }
+    local function applyTheme()
+        local acc = DE._theme.accent
+        local dark = Color3.new(acc.R * 0.12, acc.G * 0.12, acc.B * 0.12)
+        local mid = Color3.new(acc.R * 0.28, acc.G * 0.28, acc.B * 0.28)
+        if DE._ui.frame then
+            DE._ui.frame.BackgroundColor3 = dark
+            DE._ui.frame.BackgroundTransparency = DE._theme.glass and 0.35 or 0
+        end
+        if DE._ui.frameStroke then DE._ui.frameStroke.Color = mid end
+        if DE._ui.tabBtns then
+            for _, tb in pairs(DE._ui.tabBtns) do
+                if tb ~= nil then tb.BackgroundColor3 = mid end
+            end
+        end
+        if DE._ui.btn then DE._ui.btn.BackgroundColor3 = acc end
+        if DE._ui.afkBtn then DE._ui.afkBtn.BackgroundColor3 = acc end
+        if DE._ui.renderBtn then DE._ui.renderBtn.BackgroundColor3 = acc end
+        showTab(DE._ui.currentTab or 'Main')
+        local Lighting = game:GetService('Lighting')
+        local blur = Lighting:FindFirstChild('DEThemeBlur')
+        if DE._theme.glass then
+            if not blur then
+                blur = Instance.new('BlurEffect')
+                blur.Name = 'DEThemeBlur'
+                blur.Size = 10
+                blur.Parent = Lighting
+            end
+        else
+            if blur then blur:Destroy() end
+        end
+    end
+    DE._ui.applyTheme = applyTheme
+    for i, tc in ipairs(themeColors) do
+        local cb = mk('TextButton', {
+            Size = UDim2.fromOffset(46, 22),
+            Position = UDim2.new(0, ((i - 1) % 4) * 50, 0, math.floor((i - 1) / 4) * 26),
+            BackgroundColor3 = tc.color,
+            BorderSizePixel = 0,
+            Font = Enum.Font.Code,
+            TextSize = 9,
+            TextColor3 = Color3.fromRGB(255, 255, 255),
+            Text = tc.name,
+            AutoButtonColor = false,
+        }, theme)
+        mk('UICorner', { CornerRadius = UDim.new(0, 4) }, cb)
+        cb.MouseButton1Click:Connect(function()
+            DE._theme.accent = tc.color
+            applyTheme()
+            showTab('Theme')
+        end)
+    end
+    local glassBtn = mk('TextButton', {
+        Size = UDim2.new(1, 0, 0, 24),
+        Position = UDim2.new(0, 0, 0, 2 * 26 + 4),
+        BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+        BorderSizePixel = 0,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(230, 230, 235),
+        Text = 'Glass: OFF',
+        AutoButtonColor = false,
+    }, theme)
+    mk('UICorner', { CornerRadius = UDim.new(0, 4) }, glassBtn)
+    glassBtn.MouseButton1Click:Connect(function()
+        DE._theme.glass = not DE._theme.glass
+        glassBtn.Text = 'Glass: ' .. (DE._theme.glass and 'ON' or 'OFF')
+        applyTheme()
     end)
 
     -- Dynamic island
@@ -1141,7 +1185,7 @@ function DE.Start()
         end
     end)
     if DE._ui.paint then DE._ui.paint() end
-    print('[DE] v4 MODIFIED enabled')
+    print('[DE] v7 enabled')
 end
 
 function DE.Stop()
@@ -1194,11 +1238,14 @@ Env[CLEANUP_KEY] = cleanup
 -- ============================================================
 -- Boot
 -- ============================================================
-pcall(function()
-    workspace.StreamingMinRadius = 64
-    workspace.StreamingTargetRadius = 320
-    settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-end)
+    pcall(function()
+        -- Keep normal streaming radius so distant delivery locations still
+        -- stream in while teleporting across the map (low radius caused missed
+        -- pickups over long AFK runs).
+        workspace.StreamingMinRadius = 128
+        workspace.StreamingTargetRadius = 1050
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
 
 buildUI()
 buildStatsHud()
