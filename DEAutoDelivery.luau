@@ -1,5 +1,5 @@
 --!nocheck
--- DEAutoDelivery v7 — toggle UI + guarded teleport + independent anti-AFK
+-- DEAutoDelivery v9 — toggle UI + guarded teleport + independent anti-AFK
 -- Anti-AFK ported from twvl/Anti-AFK (dx9bloob): presses + releases Space every
 -- 1 second, and disables the game's Idled handlers.
 -- Requires: getgenv, getconnections (optional), VirtualInputManager
@@ -50,6 +50,7 @@ local DE = {
     _curTarget = nil, _curLoc = nil, _curPhase = nil,
     _lastTick = nil, _lastFire = nil, _progressAt = nil,
     _lastTp = nil, _lastChar = nil, _lastState = nil,
+    _dropReadyAt = nil, _trailerHover = nil, _trailerHoverPart = nil,
     _afkThread = nil, _afkToken = nil, _afkConn = nil, _keyConn = nil,
     _ui = {},
     _theme = { accent = Color3.fromRGB(34, 120, 70), glass = false },
@@ -62,17 +63,21 @@ getgenv().DEAutoDelivery = DE
 local function clearHover()
     if DE._hover then DE._hover:Destroy() end
     DE._hover, DE._hoverPart = nil, nil
+    if DE._trailerHover then DE._trailerHover:Destroy() end
+    DE._trailerHover, DE._trailerHoverPart = nil, nil
 end
 
 local function resetRoute()
     DE._curTarget, DE._curLoc, DE._curPhase = nil, nil, nil
     DE._lastTick, DE._lastFire, DE._progressAt = nil, nil, nil
     DE._lastTp, DE._lastState = nil, nil
+    DE._dropReadyAt = nil
 end
 
 local function resetAll()
     resetRoute(); clearHover()
     DE._spawnAt, DE._trailerAt, DE._retryAt = nil, nil, nil
+    DE._dropReadyAt = nil
 end
 
 local function getLoc(pos, skipLast, towing)
@@ -104,18 +109,39 @@ local function guardedTeleport(carModel, weightPart, cf, trailer, offset)
     carModel.PrimaryPart = weightPart
     carModel:SetPrimaryPartCFrame(cf)
     if trailer and trailer.Parent then trailer:PivotTo(cf * offset) end
-    weightPart.Anchored = false
 
+    -- Anchor only the trailer during settle so gravity can't pull it into the
+    -- ground; the car stays unanchored so delivery interactions keep working.
+    -- Restore collisions after the hold.
+    local anchoredParts = {}
+    local collParts = {}
     for _, model in ipairs({carModel, trailer}) do
         if model then
             for _, v in ipairs(model:GetDescendants()) do
                 if v:IsA('BasePart') then
                     v.AssemblyLinearVelocity = Vector3.zero
                     v.AssemblyAngularVelocity = Vector3.zero
+                    if model == trailer and not v.Anchored then
+                        v.Anchored = true
+                        table.insert(anchoredParts, v)
+                    end
+                    if v.CanCollide then
+                        v.CanCollide = false
+                        table.insert(collParts, v)
+                    end
                 end
             end
         end
     end
+    weightPart.Anchored = false
+    task.delay(2, function()
+        for _, v in ipairs(anchoredParts) do
+            pcall(function() v.Anchored = false end)
+        end
+        for _, v in ipairs(collParts) do
+            pcall(function() v.CanCollide = true end)
+        end
+    end)
     return true
 end
 
@@ -139,6 +165,18 @@ local function tp(cf)
         DE._hover.Velocity = Vector3.zero
         DE._hover.Parent = car.WeightPart
         DE._hoverPart = car.WeightPart
+        -- Hold the trailer in place too so it doesn't settle into the ground.
+        local _tr = towablesUtil.GetAttachedTrailerFromVehicle(car.Model)
+        if _tr and _tr.Parent then
+            local _tp = _tr.PrimaryPart or _tr:FindFirstChildWhichIsA('BasePart')
+            if _tp then
+                DE._trailerHover = Instance.new('BodyVelocity')
+                DE._trailerHover.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+                DE._trailerHover.Velocity = Vector3.zero
+                DE._trailerHover.Parent = _tp
+                DE._trailerHoverPart = _tp
+            end
+        end
     else
         local hum = char:FindFirstChildOfClass('Humanoid')
         if hum and hum.SeatPart then return false end
@@ -266,6 +304,7 @@ local function step()
 
     if newRoute then
         DE._curTarget, DE._curLoc, DE._curPhase, DE._lastFire = nil, nil, nil, nil
+        DE._dropReadyAt = nil
     end
 
     if not DE._progressAt or newRoute or (state == nil) ~= (DE._lastState == nil)
@@ -314,6 +353,14 @@ local function step()
     end
     local pos = target + Vector3.new(0, offsetY, 0)
     local part = hum.SeatPart or hrp
+
+    -- 3s delay after pickup before teleporting to the destination, so the
+    -- server registers travel time instead of awarding $0 for instant delivery.
+    if phase == 'drop' and DE._curPhase ~= 'drop' then
+        if not DE._dropReadyAt then DE._dropReadyAt = tick() + 3 end
+        if tick() < DE._dropReadyAt then return end
+    end
+    if phase ~= 'drop' then DE._dropReadyAt = nil end
 
     if target ~= DE._curTarget or phase ~= DE._curPhase
         or ((part.Position - pos).Magnitude > deliveryUtil.GetPickupRadius() / 2
@@ -378,10 +425,14 @@ end
 -- ============================================================
 -- Anti-AFK (independent, self-cadenced)
 -- ============================================================
--- Port of twvl/Anti-AFK: press + release the jump key once per second so the
--- idle timer never trips. Real key events (not VirtualUser clicks) are what
--- Roblox counts as user input, which is why the old right-click pulse failed.
--- While driving, Space is ignored by the vehicle seat, so it is harmless.
+-- Robust anti-AFK: disable the game's Idled handlers AND proactively
+-- simulate real user input every ~1s so the server-side idle timer never
+-- accumulates (Roblox kicks after ~20 min of no input). Uses multiple
+-- input methods so it works across executors; real key events (VIM) are
+-- preferred because synthetic clicks may not reset the idle timer.
+local AFK_PULSE_INTERVAL = 1
+local AFK_KEY = Enum.KeyCode.Space
+
 local function disableIdledHandlers()
     if getconnections then
         pcall(function()
@@ -394,21 +445,84 @@ end
 
 local function afkPulse()
     disableIdledHandlers()
+    -- Method 1: OS-level key press (OpiumwareMac) - counts as real input
+    pcall(function()
+        if keypress then keypress(32) end
+        task.wait(0.05)
+        if keyrelease then keyrelease(32) end
+    end)
+    -- Method 2: key tap helper (press+release in one call)
+    pcall(function()
+        if keytap then keytap(32) end
+    end)
+    -- Method 3: VIM key event (counts on most executors)
+    pcall(function()
+        VIM:SendKeyEvent(true, AFK_KEY, false, game)
+        VIM:SendKeyEvent(false, AFK_KEY, false, game)
+    end)
+    -- Method 4: mouse movement (real cursor move)
+    pcall(function()
+        if mousemoverel then mousemoverel(1, 0) end
+    end)
+    -- Method 5: VirtualUser click (fallback)
     pcall(function()
         VU:CaptureController()
         VU:ClickButton2(Vector2.zero)
+    end)
+    -- Method 6: humanoid jump nudge
+    pcall(function()
+        local char = plr.Character
+        local hum = char and char:FindFirstChildOfClass('Humanoid')
+        if hum then hum.Jump = true end
     end)
 end
 
 local function startAntiAfk()
     DE.AntiAfkEnabled = true
     disableIdledHandlers()
+
+    -- Already pulsing? just make sure the listener exists.
+    if DE._afkThread and coroutine.status(DE._afkThread) ~= 'dead' and DE._afkToken then
+        if not DE._afkConn then
+            DE._afkConn = plr.Idled:Connect(afkPulse)
+        end
+        return
+    end
+
     if DE._afkConn then pcall(function() DE._afkConn:Disconnect() end) end
     DE._afkConn = plr.Idled:Connect(afkPulse)
+
+    -- NOTE: task.spawn runs the function immediately, so the loop must not
+    -- test DE._afkThread (assigned only after spawn returns). Token created
+    -- before spawning is the cancel handle.
+    local token = {}
+    DE._afkToken = token
+    DE._afkThread = task.spawn(function()
+        local lastBurst = tick() - 19 * 60  -- fire a full burst on first iteration
+        while DE._afkToken == token and DE.AntiAfkEnabled do
+            -- Safety net: tiny mouse nudge every second (harmless, keeps the
+            -- platform idle timer from ever reaching 20 min).
+            pcall(function()
+                if mousemoverel then mousemoverel(1, 0) end
+            end)
+            -- Requested: a full anti-AFK burst every 19 min for safety margin.
+            if tick() - lastBurst >= 19 * 60 then
+                afkPulse()
+                lastBurst = tick()
+            end
+            task.wait(AFK_PULSE_INTERVAL)
+        end
+        if DE._afkToken == token then
+            DE._afkToken = nil
+            DE._afkThread = nil
+        end
+    end)
 end
 
 local function stopAntiAfk()
     DE.AntiAfkEnabled = false
+    DE._afkToken = nil
+    DE._afkThread = nil
     if DE._afkConn then pcall(function() DE._afkConn:Disconnect() end) end
     DE._afkConn = nil
 end
@@ -417,6 +531,7 @@ function DE.ToggleAntiAfk()
     if DE.AntiAfkEnabled then stopAntiAfk() else startAntiAfk() end
     return DE.AntiAfkEnabled
 end
+
 
 -- ============================================================
 -- Money (from live HUD)
@@ -560,7 +675,7 @@ local function buildUI()
         TextSize = 13,
         TextColor3 = Color3.fromRGB(220, 220, 225),
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = 'DE Auto Delivery  v7',
+        Text = 'DE Auto Delivery  v9',
     }, frame)
     DE._ui.title = title
 
@@ -1185,7 +1300,7 @@ function DE.Start()
         end
     end)
     if DE._ui.paint then DE._ui.paint() end
-    print('[DE] v7 enabled')
+    print('[DE] v9 enabled')
 end
 
 function DE.Stop()
