@@ -1,5 +1,5 @@
 --!nocheck
--- DEAutoDelivery v9 — toggle UI + guarded teleport + independent anti-AFK
+-- DEAutoDelivery v12 — toggle UI + guarded teleport + independent anti-AFK
 -- Anti-AFK ported from twvl/Anti-AFK (dx9bloob): presses + releases Space every
 -- 1 second, and disables the game's Idled handlers.
 -- Requires: getgenv, getconnections (optional), VirtualInputManager
@@ -97,58 +97,12 @@ end
 -- ============================================================
 -- Guarded teleport
 -- ============================================================
-local function guardedTeleport(carModel, weightPart, cf, trailer, offset)
-    local chassis = vehicles.getActiveChassisController()
-    if chassis then chassis.Teleporting = true end
-
-    task.defer(function()
-        if chassis then chassis.Teleporting = false end
-    end)
-
-    tpGuard.AuthorizeNextTeleport()
-    carModel.PrimaryPart = weightPart
-    carModel:SetPrimaryPartCFrame(cf)
-    if trailer and trailer.Parent then trailer:PivotTo(cf * offset) end
-
-    -- Anchor only the trailer during settle so gravity can't pull it into the
-    -- ground; the car stays unanchored so delivery interactions keep working.
-    -- Restore collisions after the hold.
-    local anchoredParts = {}
-    local collParts = {}
-    for _, model in ipairs({carModel, trailer}) do
-        if model then
-            for _, v in ipairs(model:GetDescendants()) do
-                if v:IsA('BasePart') then
-                    v.AssemblyLinearVelocity = Vector3.zero
-                    v.AssemblyAngularVelocity = Vector3.zero
-                    if model == trailer and not v.Anchored then
-                        v.Anchored = true
-                        table.insert(anchoredParts, v)
-                    end
-                    if v.CanCollide then
-                        v.CanCollide = false
-                        table.insert(collParts, v)
-                    end
-                end
-            end
-        end
-    end
-    weightPart.Anchored = false
-    task.delay(2, function()
-        for _, v in ipairs(anchoredParts) do
-            pcall(function() v.Anchored = false end)
-        end
-        for _, v in ipairs(collParts) do
-            pcall(function() v.CanCollide = true end)
-        end
-    end)
-    return true
-end
-
 local function tp(cf)
     local char = plr.Character
     if not char then return false end
+
     local car = vehicleUtil.getPlayerData(plr)
+    local chassis = vehicles.getActiveChassisController()
 
     if car and car.Model and car.WeightPart then
         if not car.Model.Parent or not car.WeightPart.Parent then return false end
@@ -156,31 +110,62 @@ local function tp(cf)
         local offset = trailer and car.WeightPart.CFrame:ToObjectSpace(trailer:GetPivot())
         local hum = char:FindFirstChildOfClass('Humanoid')
         if hum and hum.SeatPart then cf = cf * hum.SeatPart.CFrame:ToObjectSpace(car.WeightPart.CFrame) end
+        if chassis then chassis.Teleporting = true end
 
-        if not guardedTeleport(car.Model, car.WeightPart, cf, trailer, offset) then return false end
+        task.defer(function()
+            if chassis then chassis.Teleporting = false end
+        end)
 
+        -- Disable the hitch constraint during teleport so the physics solver
+        -- doesn't try to resolve a huge distance, which glitches the truck
+        -- into the ground and can cause the trailer to despawn.
+        local hitchConstraints = {}
+        for _, model in ipairs({car.Model, trailer}) do
+            if model then
+                for _, v in ipairs(model:GetDescendants()) do
+                    if v:IsA('BallSocketConstraint') then
+                        v.Enabled = false
+                        table.insert(hitchConstraints, v)
+                    end
+                end
+            end
+        end
+
+        tpGuard.AuthorizeNextTeleport()
+        car.Model.PrimaryPart = car.WeightPart
+        car.Model:SetPrimaryPartCFrame(cf)
+        if trailer and trailer.Parent then trailer:PivotTo(cf * offset) end
+        car.WeightPart.Anchored = false
+
+        -- Re-enable the hitch constraint after physics settles.
+        task.delay(0.5, function()
+            for _, c in ipairs(hitchConstraints) do
+                pcall(function() c.Enabled = true end)
+            end
+        end)
         clearHover()
+
         DE._hover = Instance.new('BodyVelocity')
         DE._hover.MaxForce = Vector3.new(1e9, 1e9, 1e9)
         DE._hover.Velocity = Vector3.zero
         DE._hover.Parent = car.WeightPart
         DE._hoverPart = car.WeightPart
-        -- Hold the trailer in place too so it doesn't settle into the ground.
-        local _tr = towablesUtil.GetAttachedTrailerFromVehicle(car.Model)
-        if _tr and _tr.Parent then
-            local _tp = _tr.PrimaryPart or _tr:FindFirstChildWhichIsA('BasePart')
-            if _tp then
-                DE._trailerHover = Instance.new('BodyVelocity')
-                DE._trailerHover.MaxForce = Vector3.new(1e9, 1e9, 1e9)
-                DE._trailerHover.Velocity = Vector3.zero
-                DE._trailerHover.Parent = _tp
-                DE._trailerHoverPart = _tp
+
+        for _, model in ipairs({car.Model, trailer}) do
+            if model then
+                for _, v in ipairs(model:GetDescendants()) do
+                    if v:IsA('BasePart') then
+                        v.AssemblyLinearVelocity = Vector3.zero
+                        v.AssemblyAngularVelocity = Vector3.zero
+                    end
+                end
             end
         end
     else
         local hum = char:FindFirstChildOfClass('Humanoid')
         if hum and hum.SeatPart then return false end
         char:PivotTo(cf)
+
         local hrp = char:FindFirstChild('HumanoidRootPart')
         if hrp then
             clearHover()
@@ -193,6 +178,7 @@ local function tp(cf)
             hrp.AssemblyAngularVelocity = Vector3.zero
         end
     end
+
     return true
 end
 
@@ -207,7 +193,6 @@ local function setupVehicle(hum, state)
         return true
     end
 
-    -- Otherwise fall back to v3 auto-spawn logic.
     if not DE._checked then
         local owned = vehicleData.GetOwnedVehicleIds(plr, true)
         local capacity = 0
@@ -341,23 +326,13 @@ local function step()
 
     if not target then return end
 
-    local offsetY = 8
-    local _car = vehicleUtil.getPlayerData(plr)
-    if _car and _car.Model and _car.Model.Parent then
-        local h = _car.Model:GetExtentsSize().Y
-        local trailer = towablesUtil.GetAttachedTrailerFromVehicle(_car.Model)
-        if trailer and trailer.Parent then
-            h = math.max(h, trailer:GetExtentsSize().Y)
-        end
-        offsetY = math.clamp(h / 2 + 2, 4, 9)
-    end
-    local pos = target + Vector3.new(0, offsetY, 0)
+    local pos = target + Vector3.new(0, math.min(3.5, deliveryUtil.GetPickupRadius() / 2), 0)
     local part = hum.SeatPart or hrp
 
-    -- 3s delay after pickup before teleporting to the destination, so the
+    -- 1s delay after pickup before teleporting to the destination, so the
     -- server registers travel time instead of awarding $0 for instant delivery.
     if phase == 'drop' and DE._curPhase ~= 'drop' then
-        if not DE._dropReadyAt then DE._dropReadyAt = tick() + 3 end
+        if not DE._dropReadyAt then DE._dropReadyAt = tick() + 1 end
         if tick() < DE._dropReadyAt then return end
     end
     if phase ~= 'drop' then DE._dropReadyAt = nil end
@@ -386,7 +361,7 @@ local function step()
 
     if loc == DE._curLoc and tick() - DE._progressAt > timeout then
         RS.Remotes.DeliveryLocationLeft:FireServer(loc)
-        if not tp(CFrame.new(target + Vector3.new(deliveryUtil.GetPickupRadius() + 8, offsetY, 0))) then return end
+        if not tp(CFrame.new(target + Vector3.new(deliveryUtil.GetPickupRadius() + 8, 3.5, 0))) then return end
         DE._curTarget, DE._curLoc, DE._lastFire = nil, nil, nil
         DE._progressAt, DE._retryAt = tick(), tick() + 0.5
         return
@@ -396,7 +371,7 @@ local function step()
     -- Delay the drop interaction so the server registers travel time instead of
     -- awarding $0 for an impossibly fast teleport delivery.
     local canInteract = true
-    if phase == 'drop' and (tick() - (DE._lastTp or 0)) < 4 then
+    if phase == 'drop' and (tick() - (DE._lastTp or 0)) < 0.5 then
         canInteract = false
     end
     if canInteract and (loc ~= DE._curLoc or (not busy and tick() - (DE._lastFire or 0) > 2)) then
@@ -498,15 +473,15 @@ local function startAntiAfk()
     local token = {}
     DE._afkToken = token
     DE._afkThread = task.spawn(function()
-        local lastBurst = tick() - 19 * 60  -- fire a full burst on first iteration
+        local lastBurst = tick() - 60  -- fire a full burst on first iteration
         while DE._afkToken == token and DE.AntiAfkEnabled do
             -- Safety net: tiny mouse nudge every second (harmless, keeps the
             -- platform idle timer from ever reaching 20 min).
             pcall(function()
                 if mousemoverel then mousemoverel(1, 0) end
             end)
-            -- Requested: a full anti-AFK burst every 19 min for safety margin.
-            if tick() - lastBurst >= 19 * 60 then
+            -- Full anti-AFK burst once per minute.
+            if tick() - lastBurst >= 60 then
                 afkPulse()
                 lastBurst = tick()
             end
@@ -640,8 +615,8 @@ local function buildUI()
     end
 
     local bigLabels = {}
-    local bigKeys = { 'money', 'rate', 'timer', 'fps', 'ping', 'players', 'status' }
-    local bigY = { 0.14, 0.21, 0.28, 0.35, 0.42, 0.49, 0.56 }
+    local bigKeys = { 'money', 'gained', 'rate', 'timer', 'fps', 'ping', 'players', 'status' }
+    local bigY = { 0.14, 0.18, 0.25, 0.32, 0.39, 0.46, 0.53, 0.60 }
     for i, k in ipairs(bigKeys) do
         bigLabels[k] = makeBigLabel(bigY[i], k .. ': --')
     end
@@ -675,7 +650,7 @@ local function buildUI()
         TextSize = 13,
         TextColor3 = Color3.fromRGB(220, 220, 225),
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = 'DE Auto Delivery  v9',
+        Text = 'DE Auto Delivery  v12',
     }, frame)
     DE._ui.title = title
 
@@ -1153,7 +1128,7 @@ local function buildStatsHud()
     hud.Name = 'StatsHud'
     hud.AnchorPoint = Vector2.new(1, 0)
     hud.Position = UDim2.new(1, -12, 0, 12)
-    hud.Size = UDim2.fromOffset(170, 160)
+    hud.Size = UDim2.fromOffset(170, 180)
     hud.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
     hud.BackgroundTransparency = 0.25
     hud.BorderSizePixel = 0
@@ -1179,12 +1154,13 @@ local function buildStatsHud()
     DE._stats = {
         user = mkLabel(4, 'User: ' .. plr.Name),
         money = mkLabel(22, 'Money: 0'),
-        rate = mkLabel(40, '$/hr: 0'),
-        timer = mkLabel(58, 'Time: 00:00'),
-        fps = mkLabel(76, 'FPS: 0'),
-        ping = mkLabel(94, 'Ping: 0 ms'),
-        players = mkLabel(112, 'Players: 0'),
-        status = mkLabel(130, 'Status: idle'),
+        gained = mkLabel(40, 'Gained: 0'),
+        rate = mkLabel(58, '$/hr: 0'),
+        timer = mkLabel(76, 'Time: 00:00'),
+        fps = mkLabel(94, 'FPS: 0'),
+        ping = mkLabel(112, 'Ping: 0 ms'),
+        players = mkLabel(130, 'Players: 0'),
+        status = mkLabel(148, 'Status: idle'),
     }
 end
 
@@ -1195,6 +1171,19 @@ local _fpsAccum = 0
 local _fpsFrames = 0
 local _statsAccum = 0
 
+local function fmtMoney(n)
+    n = tonumber(n) or 0
+    if n >= 1e9 then
+        return string.format('%.2fb', n / 1e9)
+    elseif n >= 1e6 then
+        return string.format('%.2fm', n / 1e6)
+    elseif n >= 1e3 then
+        return string.format('%.2fk', n / 1e3)
+    else
+        return tostring(math.floor(n))
+    end
+end
+
 local function updateStats()
     local s = DE._stats
     if not s then return end
@@ -1203,15 +1192,21 @@ local function updateStats()
 
     local m = getMoney()
     if m then
-        s.money.Text = 'Money: ' .. tostring(m)
-        if DE._ui.bigLabels and DE._ui.bigLabels.money then DE._ui.bigLabels.money.Text = 'Money: ' .. tostring(m) end
+        s.money.Text = 'Money: ' .. fmtMoney(m)
+        if DE._ui.bigLabels and DE._ui.bigLabels.money then DE._ui.bigLabels.money.Text = 'Money: ' .. fmtMoney(m) end
+        local gained = 0
         if DE._runStart and DE.Enabled then
-            local gained = m - (DE._startMoney or m)
+            gained = m - (DE._startMoney or m)
             local elapsed = math.max(tick() - DE._runStart, 0.001)
             local rate = math.floor((gained / elapsed) * 3600)
-            s.rate.Text = '$/hr: ' .. tostring(rate)
-            if DE._ui.bigLabels and DE._ui.bigLabels.rate then DE._ui.bigLabels.rate.Text = '$/hr: ' .. tostring(rate) end
+            s.rate.Text = '$/hr: ' .. fmtMoney(rate)
+            if DE._ui.bigLabels and DE._ui.bigLabels.rate then DE._ui.bigLabels.rate.Text = '$/hr: ' .. fmtMoney(rate) end
+        else
+            s.rate.Text = '$/hr: 0'
+            if DE._ui.bigLabels and DE._ui.bigLabels.rate then DE._ui.bigLabels.rate.Text = '$/hr: 0' end
         end
+        s.gained.Text = 'Gained: ' .. fmtMoney(gained)
+        if DE._ui.bigLabels and DE._ui.bigLabels.gained then DE._ui.bigLabels.gained.Text = 'Gained: ' .. fmtMoney(gained) end
     end
 
     if DE._runStart then
@@ -1300,7 +1295,7 @@ function DE.Start()
         end
     end)
     if DE._ui.paint then DE._ui.paint() end
-    print('[DE] v9 enabled')
+    print('[DE] v12 enabled')
 end
 
 function DE.Stop()
